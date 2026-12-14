@@ -231,7 +231,7 @@ from PySide6.QtGui import QFont, QColor, QPainter, QPixmap, QPen, QKeySequence, 
 from PySide6.QtWidgets import (QApplication, QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QLabel, QPushButton,
     QListWidget, QListWidgetItem, QLineEdit, QSpinBox, QMessageBox, QTimeEdit, QColorDialog, QSlider, QDialog,
     QFormLayout, QCheckBox, QSystemTrayIcon, QStyle, QMenu, QTabWidget, QComboBox, QDateEdit, QTextEdit, QFileDialog,
-    QToolButton, QKeySequenceEdit, QFileIconProvider, QInputDialog)
+    QToolButton, QKeySequenceEdit, QFileIconProvider, QInputDialog, QTableWidget, QTableWidgetItem, QAbstractItemView)
 
 
 def qss(d, solid=False):
@@ -336,7 +336,7 @@ class Hotkeys(QObject):
     fired = Signal(int)
 
     def __init__(self):
-        super().__init__(); self.tid = None; self.th = None
+        super().__init__(); self.tid = None; self.th = None; self.failed = []
 
     def set(self, mapping):
         self.stop()
@@ -357,8 +357,9 @@ class Hotkeys(QObject):
         from ctypes import wintypes
         u = ctypes.windll.user32; msg = wintypes.MSG()
         u.PeekMessageW(ctypes.byref(msg), None, 0, 0, 0)
-        self.tid = ctypes.windll.kernel32.GetCurrentThreadId(); ready.set()
+        self.tid = ctypes.windll.kernel32.GetCurrentThreadId()
         ok = [i for i, (m, v) in mapping.items() if u.RegisterHotKey(None, i, m | 0x4000, v)]
+        self.failed = [i for i in mapping if i not in ok]; ready.set()
         while u.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
             if msg.message == 0x0312: self.fired.emit(int(msg.wParam))
         for i in ok: u.UnregisterHotKey(None, i)
@@ -666,19 +667,60 @@ class Settings(QDialog):
         p5 = QWidget(); v5 = QVBoxLayout(p5)
         v5.addWidget(QLabel("Googleカレンダーの「非公開URL(iCal形式)」を貼り付け\n(カレンダー設定 → カレンダーの統合 → iCal形式の非公開URL)"))
         self.ics = QLineEdit(d["ics_url"]); self.ics.setPlaceholderText("https://calendar.google.com/calendar/ical/.../basic.ics"); v5.addWidget(self.ics)
-        v5.addWidget(QLabel("表示/非表示のホットキー"))
-        self.hk = QKeySequenceEdit(QKeySequence(d["hotkey"]))
-        try: self.hk.setMaximumSequenceLength(1)
-        except Exception: pass
-        v5.addWidget(self.hk)
-        v5.addWidget(QLabel("(アイコン個別のキーはランチャーの右クリックから)"))
+        v5.addWidget(QLabel("ホットキーは「ショートカット」タブで設定します"))
         chk = QPushButton("今すぐ更新を確認"); chk.clicked.connect(lambda: hub.up.check(True)); v5.addWidget(chk)
         ex = QPushButton("設定とデータを書き出し(バックアップ)"); ex.clicked.connect(self.export); v5.addWidget(ex)
         im = QPushButton("バックアップから読み込み"); im.clicked.connect(self.import_); v5.addWidget(im)
         q = QPushButton("アプリを終了"); q.clicked.connect(self.quit_app); v5.addWidget(q)
         v5.addStretch(); tabs.addTab(p5, "連携・データ")
 
+        p6 = QWidget(); v6 = QVBoxLayout(p6)
+        v6.addWidget(QLabel("キー欄をクリックして、押したい組み合わせを入力。Backspaceで解除"))
+        self.kt = QTableWidget(0, 3); self.kt.setHorizontalHeaderLabels(["対象", "キー", "状態"])
+        self.kt.horizontalHeader().setStretchLastSection(True); self.kt.setColumnWidth(0, 130); self.kt.setColumnWidth(1, 130)
+        self.kt.verticalHeader().setVisible(False); self.kt.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        v6.addWidget(self.kt); self.build_keys(); tabs.addTab(p6, "ショートカット")
+
         ok = QPushButton("保存"); ok.clicked.connect(self.accept); root.addWidget(ok)
+
+    def build_keys(self):
+        d = self.d; failed = set(getattr(self.hub.hk, "failed", []))
+        idmap = {id(v): k for k, v in self.hub.hk_map.items()}
+        rows = [("表示/非表示", d["hotkey"], None)]
+        for l in d["links"]:
+            if l.get("g"):
+                for c in l.get("items", []): rows.append((f"{l['n']} / {c['n']}", c.get("k", ""), c))
+            else: rows.append((l["n"], l.get("k", ""), l))
+        self.kt.setRowCount(len(rows)); self.keds = []; self.klinks = []; self.korig = []; self.kfail = []
+        for r, (name, key, link) in enumerate(rows):
+            self.kt.setItem(r, 0, QTableWidgetItem(name)); self.kt.setItem(r, 2, QTableWidgetItem(""))
+            ed = QKeySequenceEdit(QKeySequence(key))
+            try: ed.setMaximumSequenceLength(1)
+            except Exception: pass
+            self.kt.setCellWidget(r, 1, ed); self.keds.append(ed); self.klinks.append(link); self.korig.append(key)
+            hid = 1 if link is None else idmap.get(id(link))
+            self.kfail.append(hid in failed if hid is not None else False)
+        for ed in self.keds: ed.keySequenceChanged.connect(self.check_keys)
+        self.check_keys()
+
+    def check_keys(self, *_):
+        hks = []
+        for ed in self.keds:
+            sq = ed.keySequence(); hks.append(None if sq.isEmpty() else (to_hotkey(sq) or "bad"))
+        cnt = {}
+        for h in hks:
+            if h not in (None, "bad"): cnt[h] = cnt.get(h, 0) + 1
+        bad = ""
+        for i, (ed, h) in enumerate(zip(self.keds, hks)):
+            if h is None: st = "必須" if i == 0 else ""
+            elif h == "bad": st = "使えない組み合わせ"
+            elif cnt[h] > 1: st = "重複"
+            elif ed.keySequence().toString() == self.korig[i] and self.kfail[i]: st = "他のアプリが使用中"
+            else: st = "OK"
+            if st in ("必須", "使えない組み合わせ", "重複") and not bad:
+                bad = f"「{self.kt.item(i, 0).text()}」: " + ("空にできません" if st == "必須" else st)
+            self.kt.item(i, 2).setText(st)
+        return bad
 
     def set_theme(self, name):
         if name in THEMES: self.d["bg"], self.d["fg"], self.d["accent"] = THEMES[name]
@@ -723,16 +765,14 @@ class Settings(QDialog):
 
     def accept(self):
         if not self.imported:
-            d = self.d; seq = self.hk.keySequence(); hk = to_hotkey(seq) if not seq.isEmpty() else None
-            if hk is None:
-                QMessageBox.warning(self, "ホットキー", "Ctrl / Alt / Shift / Win のどれかと、英数字またはF1〜F12の組み合わせにしてください"); return
-            for o in leaf_links(d["links"]):
-                if o.get("k") and to_hotkey(QKeySequence(o["k"])) == hk:
-                    QMessageBox.warning(self, "ホットキー", f"「{o['n']}」のキーと重複しています"); return
+            d = self.d; msg = self.check_keys()
+            if msg: QMessageBox.warning(self, "ショートカット", msg); return
+            for ed, link in zip(self.keds[1:], self.klinks[1:]):
+                link["k"] = "" if ed.keySequence().isEmpty() else ed.keySequence().toString()
             d.update(opacity=self.op.value(), dim=self.dim.value(), on_top=self.top.isChecked(), frameless=self.fl.isChecked(),
                      autostart=self.auto.isChecked(), work=self.w.value(), brk=self.b.value(), edge_hide=self.eh.isChecked(),
                      goal_name=self.gn.text().strip(), goal_date=date_value(self.gd), ics_url=self.ics.text().strip(),
-                     hotkey=seq.toString())
+                     hotkey=self.keds[0].keySequence().toString())
             if not d["edge_hide"]: d["dock"] = ""
             try: set_autostart(d["autostart"])
             except Exception: pass
@@ -746,7 +786,7 @@ class Hub(QWidget):
         super().__init__(); self.d = load(); self.left = 0; self.mode = None; self.cur_min = 0; self.cur_tag = "未分類"
         self.fired = set(); self.drag = None; self.today = datetime.date.today(); self.pix = None
         self.cal_text = ""; self.events = []; self.toasts = []; self.dock_hidden = False; self.anim = None
-        self.notes = None; self.hk_map = {}
+        self.notes = None; self.hk_map = {}; self.warned = set()
         if self.d["mini"]: self.resize(260, 118)
         else: self.resize(340, 600)
         if self.d["pos"]: self.move(*self.d["pos"])
@@ -833,6 +873,9 @@ class Hub(QWidget):
                 hk = to_hotkey(QKeySequence(l["k"]))
                 if hk and hk not in used: used.add(hk); mapping[100 + i] = hk; self.hk_map[100 + i] = l
         self.hk.set(mapping)
+        bad = [("表示/非表示" if i == 1 else self.hk_map[i]["n"]) for i in self.hk.failed if i == 1 or i in self.hk_map]
+        new = [b for b in bad if b not in self.warned]
+        if new: self.warned.update(new); self.notify("ショートカット", "他のアプリが使用中で登録できません: " + "、".join(new))
 
     def on_hotkey(self, i):
         if i == 1: self.toggle()
