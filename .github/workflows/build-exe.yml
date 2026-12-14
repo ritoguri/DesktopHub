@@ -1,0 +1,29 @@
+name: Build exe
+on:
+  workflow_dispatch:
+  push:
+    tags: ['v*']
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install PySide6 pyinstaller
+      - if: startsWith(github.ref, 'refs/tags/')
+        env:
+          TAG: ${{ github.ref_name }}
+        run: python set_version.py
+      - run: pyinstaller --noconsole --onefile --name DesktopHub desktop_hub.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: DesktopHub
+          path: dist/DesktopHub.exe
+      - if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/DesktopHub.exe
