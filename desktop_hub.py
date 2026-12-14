@@ -13,7 +13,7 @@ DEFAULT = {"opacity": 92, "bg": "#16181d", "fg": "#e8eaed", "accent": "#4f8cff",
            "autostart": False, "bgimg": "", "dim": 55, "goal_name": "", "goal_date": "",
            "ics_url": "", "links": [], "memo": "", "log": {}, "icon_snap": True,
            "mini": False, "edge_hide": False, "hotkey": "Ctrl+Alt+H", "tags": ["勉強", "仕事", "その他"],
-           "log2": {}, "days": [], "pending_notes": None, "dock": ""}
+           "log2": {}, "days": [], "pending_notes": None, "dock": "", "sysmon": True}
 WD = "月火水木金土日"
 
 VERSION = "v0"
@@ -223,6 +223,43 @@ def next_item(reminders, events, hm):
     c = [(r["t"], r["m"]) for r in reminders if r["t"] > hm]
     c += [(e["time"], e["title"]) for e in events if e.get("time") and e["time"] > hm]
     return min(c) if c else None
+
+
+# ---------- システム使用率 ----------
+def cpu_times():
+    if sys.platform == "win32":
+        import ctypes
+        from ctypes import wintypes
+        i, k, u = wintypes.FILETIME(), wintypes.FILETIME(), wintypes.FILETIME()
+        ctypes.windll.kernel32.GetSystemTimes(ctypes.byref(i), ctypes.byref(k), ctypes.byref(u))
+        f = lambda t: (t.dwHighDateTime << 32) | t.dwLowDateTime
+        return f(i), f(k) + f(u)
+    with open("/proc/stat") as fh:
+        p = [int(x) for x in fh.readline().split()[1:]]
+    return p[3] + (p[4] if len(p) > 4 else 0), sum(p[:8])
+
+
+def cpu_percent(prev, cur):
+    di, dt = cur[0] - prev[0], cur[1] - prev[1]
+    return 0 if dt <= 0 else max(0, min(100, round(100 * (dt - di) / dt)))
+
+
+def mem_info():
+    if sys.platform == "win32":
+        import ctypes
+        class MS(ctypes.Structure):
+            _fields_ = [("dwLength", ctypes.c_ulong), ("dwMemoryLoad", ctypes.c_ulong), ("ullTotalPhys", ctypes.c_ulonglong),
+                        ("ullAvailPhys", ctypes.c_ulonglong), ("ullTotalPageFile", ctypes.c_ulonglong), ("ullAvailPageFile", ctypes.c_ulonglong),
+                        ("ullTotalVirtual", ctypes.c_ulonglong), ("ullAvailVirtual", ctypes.c_ulonglong), ("ullAvailExtendedVirtual", ctypes.c_ulonglong)]
+        m = MS(); m.dwLength = ctypes.sizeof(m); ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(m))
+        total = m.ullTotalPhys; used = total - m.ullAvailPhys
+    else:
+        info = {}
+        with open("/proc/meminfo") as fh:
+            for ln in fh:
+                k, v = ln.split(":", 1); info[k] = int(v.split()[0]) * 1024
+        total = info["MemTotal"]; used = total - info["MemAvailable"]
+    return round(100 * used / total) if total else 0, used / 2**30, total / 2**30
 
 
 # ---------- GUI ----------
@@ -645,6 +682,7 @@ class Settings(QDialog):
         self.fl = QCheckBox("枠なし(ドラッグで移動)"); self.fl.setChecked(d["frameless"]); f.addRow(self.fl)
         self.auto = QCheckBox("PC起動時に自動起動"); self.auto.setChecked(d["autostart"]); f.addRow(self.auto)
         self.eh = QCheckBox("画面の端に寄せると自動で隠す"); self.eh.setChecked(d["edge_hide"]); f.addRow(self.eh)
+        self.sm = QCheckBox("CPU・メモリ使用率を表示"); self.sm.setChecked(d["sysmon"]); f.addRow(self.sm)
         tabs.addTab(p1, "表示")
 
         p2 = QWidget(); f2 = QFormLayout(p2)
@@ -770,7 +808,7 @@ class Settings(QDialog):
             for ed, link in zip(self.keds[1:], self.klinks[1:]):
                 link["k"] = "" if ed.keySequence().isEmpty() else ed.keySequence().toString()
             d.update(opacity=self.op.value(), dim=self.dim.value(), on_top=self.top.isChecked(), frameless=self.fl.isChecked(),
-                     autostart=self.auto.isChecked(), work=self.w.value(), brk=self.b.value(), edge_hide=self.eh.isChecked(),
+                     autostart=self.auto.isChecked(), work=self.w.value(), brk=self.b.value(), edge_hide=self.eh.isChecked(), sysmon=self.sm.isChecked(),
                      goal_name=self.gn.text().strip(), goal_date=date_value(self.gd), ics_url=self.ics.text().strip(),
                      hotkey=self.keds[0].keySequence().toString())
             if not d["edge_hide"]: d["dock"] = ""
@@ -786,8 +824,8 @@ class Hub(QWidget):
         super().__init__(); self.d = load(); self.left = 0; self.mode = None; self.cur_min = 0; self.cur_tag = "未分類"
         self.fired = set(); self.drag = None; self.today = datetime.date.today(); self.pix = None
         self.cal_text = ""; self.events = []; self.toasts = []; self.dock_hidden = False; self.anim = None
-        self.notes = None; self.hk_map = {}; self.warned = set()
-        if self.d["mini"]: self.resize(260, 118)
+        self.notes = None; self.hk_map = {}; self.warned = set(); self.sysprev = None; self.sys_text = ""; self.sys_short = ""
+        if self.d["mini"]: self.resize(260, 132)
         else: self.resize(340, 600)
         if self.d["pos"]: self.move(*self.d["pos"])
         L = QVBoxLayout(self); L.setContentsMargins(14, 10, 14, 12)
@@ -806,7 +844,8 @@ class Hub(QWidget):
         self.goal = QLabel(); self.goal.setObjectName("sub")
         self.streak = QLabel(); self.streak.setObjectName("sub")
         self.next = QLabel(); self.next.setObjectName("sub")
-        H.addWidget(self.date); H.addWidget(self.goal); H.addWidget(self.streak); H.addWidget(self.next)
+        self.sysl = QLabel(); self.sysl.setObjectName("sub")
+        H.addWidget(self.date); H.addWidget(self.goal); H.addWidget(self.streak); H.addWidget(self.next); H.addWidget(self.sysl)
         c = QLabel("TODAY"); c.setObjectName("cap"); H.addWidget(c)
         self.ev = QLabel(); self.ev.setWordWrap(True); H.addWidget(self.ev)
         cf = QLabel("FOCUS  今日の3つ"); cf.setObjectName("cap"); H.addWidget(cf)
@@ -956,7 +995,7 @@ class Hub(QWidget):
         m = self.d["mini"]; self.tabs.setVisible(not m); self.minil.setVisible(m)
         self.clock.setFont(QFont("Segoe UI", 28 if m else 38, QFont.Light))
         self.setMinimumSize(0, 0)
-        if m: self.resize(260, 118)
+        if m: self.resize(260, 132)
         else: self.resize(340, 600)
 
     def reload_all(self):
@@ -1111,6 +1150,15 @@ class Hub(QWidget):
     def snooze_reminder(self, msg):
         QTimer.singleShot(300000, lambda: self.alert("リマインダー", msg, lambda: self.snooze_reminder(msg)))
 
+    # --- システム使用率 ---
+    def update_sys(self):
+        try:
+            cur = cpu_times(); cpu = cpu_percent(self.sysprev, cur) if self.sysprev else 0; self.sysprev = cur
+            mp, used, total = mem_info()
+            self.sys_text = f"CPU {cpu}%   メモリ {mp}% ({used:.1f}/{total:.0f}GB)"; self.sys_short = f"CPU {cpu}%   MEM {mp}%"
+        except Exception:
+            self.sys_text = ""; self.sys_short = ""
+
     # --- 毎秒 ---
     def tick(self):
         now = datetime.datetime.now()
@@ -1123,7 +1171,9 @@ class Hub(QWidget):
             if r["t"] == hm and k not in self.fired:
                 self.fired.add(k); self.alert("リマインダー", r["m"], lambda m=r["m"]: self.snooze_reminder(m))
         nx = next_item(self.d["reminders"], self.events, hm); txt = f"次: {nx[0]}  {nx[1]}" if nx else ""
-        self.next.setText(txt); self.minil.setText(txt or "予定なし")
+        if self.d["sysmon"] and now.second % 2 == 0: self.update_sys()
+        self.next.setText(txt); self.sysl.setVisible(self.d["sysmon"]); self.sysl.setText(self.sys_text)
+        self.minil.setText((txt or "予定なし") + (("\n" + self.sys_short) if self.d["sysmon"] and self.sys_short else ""))
         if self.mode:
             self.left -= 1; self.tl.setText(f"{max(self.left, 0) // 60:02d}:{max(self.left, 0) % 60:02d}")
             if self.left <= 0:
